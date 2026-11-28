@@ -148,7 +148,9 @@
         return !mensagem;
     }
     
-    const campos = $$("input, select, textarea", formulario);
+    // :not([type="hidden"]) exclui o campo oculto do plano (não é algo que
+    // o usuário preenche, não tem regra de validação pra ele)
+    const campos = $$('input:not([type="hidden"]), select, textarea', formulario);
     
     campos.forEach((elemento) => {
         elemento.addEventListener("blur", () => validar(elemento));
@@ -185,6 +187,7 @@
         assunto: formulario.assunto.value,
         mensagem: formulario.mensagem.value,
         consentimento: formulario.consentimento.checked,
+        plano: formulario.plano.value,
         };
     
         try {
@@ -322,4 +325,64 @@
         campoTexto.focus();
         }
     }
+
+/* ===================================================================
+    7) PLANOS (vindos do banco via GET /api/planos)
+    ===================================================================
+*/
+
+    const listaPlanos = $("#plans-lista");
+    const campoPlanoEscolhido = $("#plano-interesse");
+
+    // Liga o clique de "Entrar na lista de espera" de cada card ao campo
+    // oculto do formulário, pra saber por qual plano a pessoa se interessou.
+    function prepararBotoesDePlano(escopo) {
+        $$("a[data-plano]", escopo).forEach((link) => {
+        link.addEventListener("click", () => {
+            if (campoPlanoEscolhido) campoPlanoEscolhido.value = link.dataset.plano;
+        });
+        });
+    }
+
+    // já liga nos cards fixos do HTML, que servem de fallback se a busca abaixo falhar
+    prepararBotoesDePlano(listaPlanos);
+
+    async function carregarPlanos() {
+        if (!listaPlanos) return;
+
+        try {
+        const resposta = await fetch("/api/planos");
+        if (!resposta.ok) throw new Error("Erro " + resposta.status);
+
+        const planos = await resposta.json();
+
+        listaPlanos.innerHTML = planos
+            .map((plano) => {
+            const precoFormatado =
+                plano.periodicidade === "anual"
+                ? Math.round(plano.preco).toLocaleString("pt-BR")
+                : plano.preco.toLocaleString("pt-BR", { minimumFractionDigits: 2 });
+            const periodo = plano.periodicidade === "anual" ? "/ ano" : "/ mês";
+
+            return `
+                <article class="plan ${plano.destaque ? "plan--featured" : ""} reveal is-visible">
+                ${plano.destaque ? '<span class="plan__tag">Mais popular</span>' : ""}
+                <h3>${plano.nome}</h3>
+                <p class="plan__price">R$ <strong>${precoFormatado}</strong> <small>${periodo}</small></p>
+                <ul>
+                    ${plano.recursos.map((recurso) => `<li>${recurso}</li>`).join("")}
+                </ul>
+                <a href="#contato" class="btn ${plano.destaque ? "btn--primary" : "btn--outline"} btn--block" data-plano="${plano.nome}">Entrar na lista de espera</a>
+                </article>
+            `;
+            })
+            .join("");
+
+        prepararBotoesDePlano(listaPlanos);
+        } catch (erro) {
+        console.error("Não consegui carregar os planos do banco, mantendo os cards fixos:", erro);
+        }
+    }
+
+    carregarPlanos();
 })()

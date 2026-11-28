@@ -265,7 +265,11 @@
                     <p>Valores previstos, que serão validados durante o beta.</p>
                 </header>
 
-                <div class="plans">
+                <!-- O conteúdo abaixo é um "esqueleto" fixo: aparece só se o
+                     JavaScript não carregar. Assim que o script.js busca os
+                     planos em GET /api/planos (dados vindos do banco), ele
+                     substitui este conteúdo pelos planos reais. -->
+                <div class="plans" id="plans-lista">
 
                     <!-- Plano Pro -->
                     <article class="plan plan--featured reveal">
@@ -280,7 +284,7 @@
                             <li>Lembretes e resumo semanal</li>
                             <li>Fechamento mensal em PDF</li>
                         </ul>
-                        <a href="#contato" class="btn btn--primary btn--block">Entrar na lista de espera</a>
+                        <a href="#contato" class="btn btn--primary btn--block" data-plano="Pro">Entrar na lista de espera</a>
                     </article>
 
                     <!-- Plano Anual. -->
@@ -292,7 +296,7 @@
                             <li>Equivale a cerca de R$ 16,58 por mês</li>
                             <li>Pagamento único no ano</li>
                         </ul>
-                        <a href="#contato" class="btn btn--outline btn--block">Entrar na lista de espera</a>
+                        <a href="#contato" class="btn btn--outline btn--block" data-plano="Anual">Entrar na lista de espera</a>
                     </article>
 
                 </div>
@@ -390,6 +394,11 @@
 
                     <!-- novalidate: desliga as mensagens padrão do navegador-->
                     <form id="form-contato" novalidate>
+
+                        <!-- Preenchido em JS quando o visitante clica em "Entrar na
+                             lista de espera" de um card de plano (seção #planos).
+                             Fica vazio se ele chegou ao formulário de outro jeito. -->
+                        <input type="hidden" id="plano-interesse" name="plano" value="" />
 
                         <!-- Campo: nome. -->
                         <div class="field">
