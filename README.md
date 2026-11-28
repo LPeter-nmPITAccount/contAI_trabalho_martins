@@ -24,19 +24,27 @@ O site apresenta o produto, os planos previstos e uma lista de espera para o bet
 
 ## Instalação e execução
 
-Pré-requisitos: **Node.js 20 ou mais recente** e uma chave gratuita da Groq em <https://console.groq.com/keys>.
+Pré-requisitos: **Node.js 20 ou mais recente**, uma chave gratuita da Groq em <https://console.groq.com/keys> e um projeto no [Supabase](https://supabase.com) (banco PostgreSQL gratuito).
 
 ```bash
 # 1. instalar as dependências
 npm install
 
 # 2. criar o arquivo .env a partir do modelo
-cp .env.exemplo .env        # no Windows: copy .env.exemplo .env
+cp .env.example .env        # no Windows: copy .env.example .env
 
-# 3. abrir o .env e colar a sua chave:
+# 3. abrir o .env e preencher:
 #    GROQ_API_KEY=sua_chave_aqui
+#    DATABASE_URL=a connection string do Supabase -- use a do "Connection
+#                 pooling", modo Transaction (porta 6543). A conexão direta
+#                 (db.<ref>.supabase.co) só tem endereço IPv6 por padrão e
+#                 costuma falhar em redes sem suporte a IPv6.
 
-# 4. ligar o servidor
+# 4. criar as tabelas e os dados iniciais no Supabase (SQL Editor), nesta ordem:
+#    banco/01_criacao.sql
+#    banco/02_carga.sql
+
+# 5. ligar o servidor
 npm start
 ```
 
@@ -52,13 +60,13 @@ Se aparecer `model not found` (ou erro 404 dizendo que você não tem acesso ao 
 - Cabeçalho com logomarca e menu de navegação funcional (Início, Sobre, Funcionalidades, Planos, FAQ, Contato), com menu "hambúrguer" no celular.
 - Seções: apresentação do sistema e público-alvo, como funciona, funcionalidades do MVP em cards (CSS Grid), painel de demonstração, planos, privacidade, perguntas frequentes e formulário.
 - Painel de demonstração interativo, com dados fictícios, separando gastos profissionais e pessoais, gráfico por categoria e barra do limite anual do MEI.
-- Formulário de contato e lista de espera, com validação no navegador e no servidor, consentimento (LGPD) e gravação em `contatos.json`.
+- Formulário de contato e lista de espera, com validação no navegador e no servidor, consentimento (LGPD) e gravação no banco (Postgres/Supabase), agrupando os envios da mesma pessoa pelo e-mail.
 - Layout responsivo, foco visível, textos alternativos e respeito à preferência de menos animações.
 
 **Chat com a Taí (IA)**
 - Botão flutuante que abre o chat, com sugestões de perguntas.
 - Memória da conversa por visitante.
-- Registro de interesse na lista de espera feito pela própria IA (ferramenta `registrar_interesse`), gravado em `interesses.json`.
+- Registro de interesse na lista de espera feito pela própria IA (ferramenta `registrar_interesse`), gravado no mesmo banco de dados do formulário.
 
 ## Integração com Inteligência Artificial
 
@@ -79,20 +87,34 @@ Se aparecer `model not found` (ou erro 404 dizendo que você não tem acesso ao 
 
 ```
 contai/
+├── banco/                   banco de dados (AV3 de Banco de Dados)
+│   ├── 01_criacao.sql       tabelas, chaves e restrições
+│   ├── 02_carga.sql         dados reais (assuntos, planos, recursos) + fictícios de teste
+│   ├── 03_consultas.sql     5 SELECTs comentados com a pergunta de cada um
+│   ├── esquema.md           esquema relacional, dicionário de dados e decisões de chave/FK
+│   └── der.png              diagrama entidade-relacionamento
 ├── public/                  site entregue ao navegador
 │   ├── index.html           estrutura e conteúdo da página
 │   ├── styles.css           estilos e responsividade
 │   ├── script.js            menu, painel de demonstração, formulário e chat
 │   └── img/                 logo, mascote e favicon
-├── server.js                servidor Express: /api/chat e /api/contato
+├── server.js                servidor Express: /api/chat, /api/contato e /api/planos
 ├── persona.js               persona, conhecimento e regras da Taí
 ├── package.json             dependências e script npm start
-├── .env.exemplo             modelo do arquivo de configuração
-├── .gitignore               ignora node_modules, .env e os JSON gerados
+├── .env.example             modelo do arquivo de configuração
+├── .gitignore               ignora node_modules e .env
 └── README.md
 ```
 
-Arquivos criados em tempo de execução (não vão para o GitHub): `.env`, `contatos.json` e `interesses.json`.
+Arquivo criado em tempo de execução (não vai para o GitHub): `.env`. Os contatos do formulário/chat e os planos agora moram no banco (Supabase), não em arquivos locais.
+
+## Banco de dados
+
+A pasta `banco/` guarda o banco PostgreSQL (Supabase) que sustenta a página: os contatos do formulário e do chat da Taí, e os planos exibidos no site. Veja `banco/esquema.md` para o esquema completo, o dicionário de dados e as decisões de chave primária/estrangeira.
+
+- `GET /api/planos`: lê os planos e seus recursos do banco (JOIN `plano`–`plano_recurso`–`recurso`) para montar os cards da seção Planos.
+- `POST /api/contato`: acha ou cria o interessado pelo e-mail normalizado, grava o contato e, se um plano foi escolhido, registra o interesse em `interessado_plano`.
+- O chat da Taí usa o mesmo caminho (função `registrar_interesse`), com `origem = 'chat'`.
 
 ## Observações sobre o produto
 
