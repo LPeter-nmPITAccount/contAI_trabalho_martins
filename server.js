@@ -2,9 +2,11 @@ import express from "express";
 import { fileURLToPath } from "url";
 import path from "path";
 import dotenv from "dotenv";
-import fs from "fs";
 import Groq from "groq-sdk";
+import pg from "pg";
 import { PERSONA, CONHECIMENTO, REGRAS } from "./persona.js";
+
+const { Pool } = pg;
 
 dotenv.config({ quiet: true });
 
@@ -24,17 +26,37 @@ const maxItensHistorico = 30;
 const maxSessoes = 500;
 const limiteRequisicoesPorMinuto = 20;
 
-const arquivoInteresses = path.join(diretorioAtual, "interesses.json");
-const arquivoContatos = path.join(diretorioAtual, "contatos.json");
-
 if (!process.env.GROQ_API_KEY) {
   console.warn(
     "\n⚠️  GROQ_API_KEY não encontrada!\n" +
-      "   Copie .env.exemplo para .env e cole sua chave (https://console.groq.com/keys).\n"
+      "   Copie .env.example para .env e cole sua chave (https://console.groq.com/keys).\n"
+  );
+}
+
+if (!process.env.DATABASE_URL) {
+  console.warn(
+    "\n⚠️  DATABASE_URL não encontrada!\n" +
+      "   Copie .env.example para .env e cole a string de conexão do Supabase.\n"
   );
 }
 
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY || "sem-chave" });
+
+// Pool de conexões com o Postgres (Supabase). Uma "pool" reaproveita conexões
+// já abertas em vez de abrir uma nova a cada requisição, que é lento.
+// O Supabase exige conexão criptografada (SSL); rejectUnauthorized: false
+// aceita o certificado dele sem exigir a cadeia de certificação completa --
+// comum em projetos pequenos, mas vale saber que é uma simplificação.
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+});
+
+// Sem isso, um erro de rede num cliente ocioso da pool derruba o processo
+// inteiro (é o comportamento padrão do node-postgres).
+pool.on("error", (erro) => {
+  console.error("❌ Erro inesperado na pool do Postgres:", erro.message);
+});
 
 const app = express();
 app.use(express.json({ limit: "20kb" }));
@@ -64,16 +86,40 @@ Escreva em texto simples, sem markdown (não use **, # ou tabelas).
    =====================================================================
 */
 
-function anexarJSON(arquivo, registro) {
-  let lista = [];
-  try {
-    lista = JSON.parse(fs.readFileSync(arquivo, "utf-8"));
-  } catch {
-    lista = [];
+const normalizarEmail = (email) => email.trim().toLowerCase();
+
+/**
+ * Acha o interessado pelo e-mail ou, se não existir, cria um novo.
+ * Nunca sobrescreve o nome de quem já está cadastrado (achar-ou-criar, não
+ * achar-ou-atualizar) -- é só assim que dá pra usar ON CONFLICT (email) e
+ * continuar sabendo o id da linha, exista ela antes ou não.
+ *
+ * Sem e-mail (contato só com telefone, vindo do chat), não tem como
+ * identificar se a pessoa já existe -- telefone não é UNIQUE no banco --
+ * então cada contato sem e-mail cria um interessado novo.
+ */
+async function acharOuCriarInteressado(cliente, { nome, email, telefone }) {
+  if (email) {
+    await cliente.query(
+      `INSERT INTO interessado (nome, email, telefone)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (email) DO NOTHING`,
+      [nome, email, telefone || null]
+    );
+
+    const { rows } = await cliente.query(
+      "SELECT id_interessado FROM interessado WHERE email = $1",
+      [email]
+    );
+    return rows[0].id_interessado;
   }
-  lista.push(registro);
-  fs.writeFileSync(arquivo, JSON.stringify(lista, null, 2));
-  return lista.length;
+
+  const { rows } = await cliente.query(
+    `INSERT INTO interessado (nome, telefone) VALUES ($1, $2)
+     RETURNING id_interessado`,
+    [nome, telefone]
+  );
+  return rows[0].id_interessado;
 }
 
 const acessos = new Map();
@@ -140,7 +186,6 @@ const ferramentas = [
         properties: {
           nome: { type: "string", description: "Nome do visitante." },
           contato: { type: "string", description: "WhatsApp ou e-mail do visitante." },
-          perfil: { type: "string", description: "Autônomo, MEI ou outro (opcional)." },
         },
         required: ["nome", "contato"],
       },
@@ -148,26 +193,53 @@ const ferramentas = [
   },
 ];
 
-function executarFerramenta(nome, argumentos) {
+async function executarFerramenta(nome, argumentos) {
   if (nome === "registrar_interesse") {
-    const { nome: nomeVisitante, contato, perfil } = argumentos || {};
+    const { nome: nomeVisitante, contato } = argumentos || {};
 
-    const registro = {
-      nome: textoLimpo(nomeVisitante, 120),
-      contato: textoLimpo(contato, 120),
-      perfil: textoLimpo(perfil, 60) || "não informado",
-      origem: "chat",
-      data: new Date().toLocaleString("pt-BR"),
-    };
+    const nomeLimpo = textoLimpo(nomeVisitante, 120);
+    const contatoLimpo = textoLimpo(contato, 120);
 
-    if (!registro.nome || !registro.contato) {
+    if (!nomeLimpo || !contatoLimpo) {
       return { sucesso: false, aviso: "Faltam nome e contato." };
     }
 
-    const total = anexarJSON(arquivoInteresses, registro);
-    console.log("📥 NOVO INTERESSE (chat):", registro);
+    // o contato do chat pode ser e-mail ou WhatsApp -- decide pelo formato
+    const ehEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(contatoLimpo);
+    const email = ehEmail ? normalizarEmail(contatoLimpo) : null;
+    const telefone = ehEmail ? null : contatoLimpo;
 
-    return { sucesso: true, posicao_na_lista: total };
+    const cliente = await pool.connect();
+    try {
+      await cliente.query("BEGIN");
+
+      const idInteressado = await acharOuCriarInteressado(cliente, {
+        nome: nomeLimpo,
+        email,
+        telefone,
+      });
+
+      const { rows: linhasAssunto } = await cliente.query(
+        "SELECT id_assunto FROM assunto WHERE descricao = 'Entrar na lista de espera'"
+      );
+
+      await cliente.query(
+        `INSERT INTO contato (origem, consentimento, id_interessado, id_assunto)
+         VALUES ('chat', true, $1, $2)`,
+        [idInteressado, linhasAssunto[0].id_assunto]
+      );
+
+      await cliente.query("COMMIT");
+    } catch (erro) {
+      await cliente.query("ROLLBACK");
+      console.error("❌ Erro ao registrar interesse pelo chat:", erro.message);
+      return { sucesso: false, aviso: "Não consegui registrar agora, pode tentar de novo?" };
+    } finally {
+      cliente.release();
+    }
+
+    console.log("📥 Novo interesse registrado no banco (origem: chat)");
+    return { sucesso: true };
   }
 
   return { sucesso: false, aviso: `Ferramenta inexistente: ${nome}` };
@@ -221,7 +293,7 @@ app.post("/api/chat", limitarRequisicoes, async (requisicao, resposta) => {
 
       for (const chamada of chamadas) {
         const argumentos = JSON.parse(chamada.function.arguments || "{}");
-        const resultado = executarFerramenta(chamada.function.name, argumentos);
+        const resultado = await executarFerramenta(chamada.function.name, argumentos);
 
         historico.push({
           role: "tool",
@@ -260,12 +332,13 @@ const assuntos = [
   "Outro",
 ];
 
-app.post("/api/contato", limitarRequisicoes, (requisicao, resposta) => {
+app.post("/api/contato", limitarRequisicoes, async (requisicao, resposta) => {
   const nome = textoLimpo(requisicao.body?.nome, 120);
-  const email = textoLimpo(requisicao.body?.email, 160);
+  const email = normalizarEmail(textoLimpo(requisicao.body?.email, 160));
   const assunto = textoLimpo(requisicao.body?.assunto, 60);
   const mensagem = textoLimpo(requisicao.body?.mensagem, 1000);
   const consentimento = requisicao.body?.consentimento === true;
+  const planoEscolhido = textoLimpo(requisicao.body?.plano, 40); // opcional
 
   const erros = {};
 
@@ -279,19 +352,99 @@ app.post("/api/contato", limitarRequisicoes, (requisicao, resposta) => {
     return resposta.status(400).json({ erro: "Dados inválidos.", campos: erros });
   }
 
-  const registro = {
-    nome,
-    email,
-    assunto,
-    mensagem,
-    consentimento,
-    data: new Date().toLocaleString("pt-BR"),
-  };
+  const cliente = await pool.connect();
+  try {
+    await cliente.query("BEGIN");
 
-  anexarJSON(arquivoContatos, registro);
-  console.log("📨 NOVO CONTATO:", { nome, email, assunto });
+    const idInteressado = await acharOuCriarInteressado(cliente, { nome, email });
+
+    const { rows: linhasAssunto } = await cliente.query(
+      "SELECT id_assunto FROM assunto WHERE descricao = $1",
+      [assunto]
+    );
+
+    await cliente.query(
+      `INSERT INTO contato (mensagem, origem, consentimento, id_interessado, id_assunto)
+       VALUES ($1, 'formulario', $2, $3, $4)`,
+      [mensagem, consentimento, idInteressado, linhasAssunto[0].id_assunto]
+    );
+
+    if (planoEscolhido) {
+      const { rows: linhasPlano } = await cliente.query(
+        "SELECT id_plano FROM plano WHERE nome = $1",
+        [planoEscolhido]
+      );
+
+      if (linhasPlano[0]) {
+        await cliente.query(
+          `INSERT INTO interessado_plano (id_interessado, id_plano)
+           VALUES ($1, $2)
+           ON CONFLICT (id_interessado, id_plano) DO NOTHING`,
+          [idInteressado, linhasPlano[0].id_plano]
+        );
+      }
+    }
+
+    await cliente.query("COMMIT");
+  } catch (erro) {
+    await cliente.query("ROLLBACK");
+    console.error("❌ Erro ao gravar contato:", erro.message);
+    return resposta.status(500).json({ erro: "Não foi possível enviar agora. Tente novamente." });
+  } finally {
+    cliente.release();
+  }
+
+  console.log("📨 Novo contato registrado no banco (origem: formulario)");
 
   return resposta.json({ ok: true });
+});
+
+
+/* =====================================================================
+   ROTA DOS PLANOS: GET /api/planos
+   =====================================================================
+*/
+
+app.get("/api/planos", async (requisicao, resposta) => {
+  try {
+    const { rows } = await pool.query(`
+      SELECT
+        p.id_plano,
+        p.nome,
+        p.preco,
+        p.periodicidade,
+        p.destaque,
+        r.descricao AS recurso
+      FROM plano p
+      JOIN plano_recurso pr ON pr.id_plano = p.id_plano
+      JOIN recurso r ON r.id_recurso = pr.id_recurso
+      ORDER BY p.id_plano, r.id_recurso
+    `);
+
+    // a consulta devolve uma linha por (plano, recurso); agrupa em memória
+    // pra virar uma lista de planos, cada um com sua lista de recursos
+    const planos = [];
+    for (const linha of rows) {
+      let plano = planos.find((p) => p.id_plano === linha.id_plano);
+      if (!plano) {
+        plano = {
+          id_plano: linha.id_plano,
+          nome: linha.nome,
+          preco: Number(linha.preco),
+          periodicidade: linha.periodicidade,
+          destaque: linha.destaque,
+          recursos: [],
+        };
+        planos.push(plano);
+      }
+      plano.recursos.push(linha.recurso);
+    }
+
+    return resposta.json(planos);
+  } catch (erro) {
+    console.error("❌ Erro ao buscar planos:", erro.message);
+    return resposta.status(500).json({ erro: "Não foi possível carregar os planos agora." });
+  }
 });
 
 
