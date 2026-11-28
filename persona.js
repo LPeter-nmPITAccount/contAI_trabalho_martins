@@ -30,7 +30,7 @@ O QUE É
 - Principal problema que resolve: separar o dinheiro do trabalho do dinheiro pessoal, sem planilhas.
 
 STATUS DO PRODUTO
-- O Contaí está em fase de validação e desenvolvimento. O MVP está previsto para até 20/11/2026, seguido de um beta fechado.
+- O Contaí está em fase de validação e desenvolvimento.
 - Ainda não há venda aberta ao público. O visitante pode entrar na lista de espera pelo formulário do site (seção Contato).
 
 COMO FUNCIONA
